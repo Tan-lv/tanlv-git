@@ -1,0 +1,25 @@
+{
+  "name": "横屏_1920x1080_WASDN",
+  "created_at": "2026-11-14 20:47:54",
+  "updated_at": "2026-11-14 20:47:54",
+  "note": "2026-11-14 新建：只收 W/A/S/D/N（G、Q 已停用，见 core/config.py 的 EXCLUDE_LABELS）",
+  "game_res": [
+    1920,
+    1080
+  ],
+  "crop_rel": [
+    0.258333,
+    0.035185,
+    0.703125,
+    1.0
+  ],
+  "calibrated_at": "2026-11-07 20:45:41",
+  "game": "subway_surfers",
+  "keys": {
+    "w": "W",
+    "s": "S",
+    "a": "A",
+    "d": "D",
+    "n": "N"
+  }
+}

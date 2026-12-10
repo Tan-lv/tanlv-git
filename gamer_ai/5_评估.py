@@ -30,7 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.config import Config
 from core.dataset import (MultiFrameDataset, build_animation_negatives,
                                build_approach_negatives, build_eval_transform,
-                               load_sessions, negatives_for_subset, split_indices)
+                               load_sessions, model_in_channels, negatives_for_subset,
+                               split_indices)
 from core.model import build_model
 from core.runs import pick_run
 
@@ -134,8 +135,11 @@ def per_class(y_true, y_pred, labels):
     return cm, rows
 
 
-def measure_latency(model, device, in_frames, img_size, n=60):
-    x = torch.randn(1, in_frames * 3, img_size, img_size, device=device)
+def measure_latency(model, device, in_frames, img_size, n=60, in_channels=None):
+    # ★ 通道数必须以模型实际输入为准（帧差 / 速度通道会多出 2~3 个），
+    #   否则 21 通道的模型会在这里被喂 18 通道直接报错
+    _c = int(in_channels or (in_frames * 3))
+    x = torch.randn(1, _c, img_size, img_size, device=device)
     model.eval()
     with torch.no_grad():
         for _ in range(10):
@@ -425,6 +429,9 @@ def main():
         except Exception:
             _meta = {}
     cfg.use_speed = bool(_meta.get("speed_input", False))
+    # ★ 帧差通道：模型要 3K+2(+1) 通道，MultiFrameDataset 必须按同一开关拼，
+    #   否则通道数对不上（或者更糟：数量凑巧对上了但通道错位，指标会莫名掉）
+    cfg.use_diff = bool(int(_meta.get("diff_channels") or 0) > 0)
     # ★ 2026-11-05：**必须**用模型训练时的窗口定义，不能用采集时 session.json 里的。
     #   训练用了 end_offset=102（正样本窗口提前 102ms），评估还按 0 取帧的话，
     #   等于换了考卷 —— 实测同一份权重能测出 0.78 和 0.71 两个差 7 个点的结果。
@@ -483,7 +490,9 @@ def main():
                        else ds.label_to_idx["N"] for j in range(len(ds))])
 
     # ★ 2026-11-05：按模型 meta 决定通道数（3*K 或 3*K+1 带速度标量通道）
-    _in_ch = int(_meta.get("in_channels") or (in_frames * 3))
+    _in_ch = int(_meta.get("in_channels")
+                 or model_in_channels(in_frames, getattr(cfg, "use_diff", False),
+                                      getattr(cfg, "use_speed", False)))
     model = build_model(in_frames, len(labels), pretrained=False,
                         in_channels=_in_ch).to(device)
     model.load_state_dict(ck["model_state_dict"])
@@ -526,7 +535,7 @@ def main():
         print("  因此：『该换道却输出 N』『换道动画负样本』『障碍还远负样本』这几项无法评估，已跳过。")
         print("=" * 78)
         # 延迟这里单独算一次（正常的计算在后面那段，这里提前返回了）
-        lat = measure_latency(model, device, in_frames, args.img_size)
+        lat = measure_latency(model, device, in_frames, args.img_size, in_channels=_in_ch)
         print("单张推理延迟 %.1f ms  ->  理论上限 %.0f fps   (6_自动玩.py 需要 >= 40fps)"
               % (lat, 1000.0 / max(lat, 1e-6)))
         _ed = os.path.join(args.run, "模型评估")
@@ -611,7 +620,7 @@ def main():
                 lab = ("%.0f~%.0f" % (max(lo, 0.0), hi)) if np.isfinite(hi) else ("%.0f+" % max(lo, 0.0))
                 print("  %-18s%8d%11.4f%13.1f%%" % (lab, int(msk.sum()), a_b, dg_b * 100))
 
-    lat = measure_latency(model, device, in_frames, args.img_size)
+    lat = measure_latency(model, device, in_frames, args.img_size, in_channels=_in_ch)
     print()
     print(f"单张推理延迟 {lat:.1f} ms  ->  理论上限 {1000 / lat:.0f} fps   "
           f"(6_自动玩.py 需要 >= 40fps，即 <= 25ms)  {'OK' if lat <= 25 else '偏慢'}")

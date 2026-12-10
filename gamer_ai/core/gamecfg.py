@@ -210,6 +210,16 @@ def align_with_model(meta: dict, game: str = None, keys: str = None,
     model_km = {str(k).upper(): v for k, v in (meta.get("key_map") or {}).items()}
     mgame = meta.get("game")
     notes: List[str] = []
+    # ★ 2026-11-11：整个项目不再使用的类别（core/config.py 的 EXCLUDE_LABELS）。
+    #   老模型（7 类、含 Q）照样能跑，只是**不会**再按下 q —— 否则"删了 Q 的数据，
+    #   上线却还在按 q"就成了笑话。
+    from .config import EXCLUDE_LABELS as _EXCL
+    _dropped = [lb for lb in model_labels if lb in _EXCL]
+    if _dropped:
+        model_labels = [lb for lb in model_labels if lb not in _EXCL]
+        model_km = {k: v for k, v in model_km.items() if k not in _EXCL}
+        notes.append("[提示] 模型里有 %s，但已在 core/config.py 的 EXCLUDE_LABELS 里禁用"
+                     " —— 不会发这些键，也不参与对齐" % _dropped)
 
     # ---- 定游戏名：命令行 > 模型自带 > 当前游戏 ----
     gname = game or mgame or current()
@@ -253,6 +263,8 @@ def align_with_model(meta: dict, game: str = None, keys: str = None,
         notes.append("[警告] " + msg)
 
     # ---- 类别并集（计数/目录/写样本都不会缺） ----
+    if _EXCL:
+        key_map = {k: v for k, v in key_map.items() if k not in _EXCL}
     labels = sorted(set(model_labels) | set(key_map.keys()))
     g_labels = sorted(set(((g or {}).get("ACTION_KEYS") or {}).values())
                       | set(((g or {}).get("MARKER_KEYS") or {}).values()))

@@ -93,6 +93,9 @@ def main() -> int:
         return 1
 
     tf = D.build_eval_transform(SZ)
+    # ★ 帧差 / 速度通道：必须和训练端一字不差（21 通道模型拼少了直接崩）
+    _speed_in = bool(meta.get("speed_input"))
+    _diff_in = bool(int(meta.get("diff_channels") or 0) > 0)
     cand = [m for m in samples if m["label"] in ACTION]
     # 均匀抽样，保证各类都有
     by = {}
@@ -120,14 +123,9 @@ def main() -> int:
             if times[-1] < o or times[0] > o:
                 continue
             idx = D.select_window_indices(m, K, 1, float(o))
-            x1 = D.flatten_frames(tf(D.to_video_tensor(D.read_strip(m, idx))))
-            if meta.get("speed_input"):
-                # 与 core/dataset.py 完全一致：z = log1p(speed_px_s)/4.6，整图填同一个值
-                import math
-                _sp = float(m.get("speed_px_s") or 0.0)
-                _z = min(math.log1p(max(0.0, _sp)) / 4.6, 2.0)
-                x1 = torch.cat([x1, torch.full((1, x1.shape[-2], x1.shape[-1]),
-                                               _z, dtype=x1.dtype)], dim=0)
+            x1 = D.build_model_input(tf(D.to_video_tensor(D.read_strip(m, idx))),
+                                     use_diff=_diff_in, use_speed=_speed_in,
+                                     speed_px_s=float(m.get("speed_px_s") or 0.0))
             xs.append(x1)
             used.append(float(o))
         if not xs:

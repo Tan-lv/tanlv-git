@@ -79,7 +79,8 @@ import torch.nn.functional as F
 from core.capture import WindowCapture
 from core.config import Config, key_for_label
 from core.geometry import deploy_geometry
-from core.dataset import (append_speed_channel, build_eval_transform, flatten_frames,
+from core.dataset import (append_speed_channel, build_eval_transform, build_model_input,
+                          flatten_frames, model_in_channels,
                                to_video_tensor)
 from core.hookstate import (HookStateClient, ensure_state_server, open_client,
                                 kill_state_server, STATE_LOG)
@@ -419,7 +420,9 @@ class IterCollector:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         # ★ 2026-11-05：可能带速度标量通道（3*K+1），按 meta 建，别写死
         self.speed_input = bool(m.get("speed_input", False))
-        self.in_channels = int(m.get("in_channels") or (self.K * 3))
+        self.use_diff = bool(int(m.get("diff_channels") or 0) > 0)
+        self.in_channels = int(m.get("in_channels")
+                              or model_in_channels(self.K, self.use_diff, self.speed_input))
         self.model = build_model(self.K, len(self.labels), pretrained=False,
                                  in_channels=self.in_channels)
         ck = torch.load(ckpt, map_location="cpu")
@@ -628,11 +631,10 @@ class IterCollector:
                 return None
             frames.append(f)
         x = to_video_tensor(np.stack(frames))
-        x = flatten_frames(self.transform(x))
+        x = self.transform(x)
+        sp = 0.0
         if getattr(self, "speed_input", False):
-            # 与 core/dataset.py 的 speed_to_z 完全一致（整图填同一个值）
             rec = self.ring.latest(9)
-            sp = 0.0
             if len(rec) >= 3:
                 try:
                     from core import speed as _spd
@@ -640,7 +642,10 @@ class IterCollector:
                                                   [t * 1000 for t, _ in rec], stride=1)
                 except Exception:
                     sp = 0.0
-            x = append_speed_channel(x, sp)
+        # 帧差 + 速度通道都由 build_model_input 拼（与训练/评估/自动玩同一份代码）
+        x = build_model_input(x, use_diff=getattr(self, "use_diff", False),
+                              use_speed=getattr(self, "speed_input", False),
+                              speed_px_s=sp)
         return x.unsqueeze(0).to(self.device)
 
     # ------------------------------------------------------------------

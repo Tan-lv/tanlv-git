@@ -61,3 +61,7 @@ _褰掓。/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# ===== 论文临时文件（预览图/中间版本）=====
+paper/_*.png
+paper/论文_*.pdf

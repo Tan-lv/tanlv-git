@@ -131,6 +131,20 @@ def create(name: str, geometry: dict = None, note: str = "",
     return d
 
 
+def _drop_excluded(km: dict) -> dict:
+    """去掉整个项目不再使用的类别（core/config.py 的 EXCLUDE_LABELS）。
+
+    ★ 2026-11-11：档案 profile.json 里记的是**采集当时**的按键表快照（含 q=Q），
+      而 2_采集.py 的优先级是「档案的按键表 > games/<游戏>.py」，所以光改游戏文件
+      不够，采集时仍然会把 q 当动作键录进来。这里统一过滤，档案文件本身不动
+      （它是历史记录），但采集/显示都看不到 Q 了。
+    """
+    from .config import EXCLUDE_LABELS
+    if not EXCLUDE_LABELS:
+        return km
+    return {k: v for k, v in km.items() if str(v).upper() not in EXCLUDE_LABELS}
+
+
 def keys_of(name: str) -> dict:
     """读档案里的按键表（keys.json > profile.json 里的 keys）；没有返回 {}。"""
     if not name:
@@ -138,12 +152,13 @@ def keys_of(name: str) -> dict:
     p = os.path.join(profile_dir(name), KEYS_NAME)
     if os.path.isfile(p):
         try:
-            return {str(k): str(v) for k, v in
-                    (json.load(open(p, encoding="utf-8")).get("keys") or {}).items()}
+            return _drop_excluded({str(k): str(v) for k, v in
+                                   (json.load(open(p, encoding="utf-8")).get("keys")
+                                    or {}).items()})
         except Exception:
             pass
     info = load(name) or {}
-    return {str(k): str(v) for k, v in (info.get("keys") or {}).items()}
+    return _drop_excluded({str(k): str(v) for k, v in (info.get("keys") or {}).items()})
 
 
 def game_of(name: str) -> Optional[str]:
@@ -228,8 +243,9 @@ def describe(name: str) -> str:
     s = "档案 %s" % name
     if info.get("game"):
         s += "  游戏 %s" % info["game"]
-    if info.get("keys"):
-        s += "  按键 %s" % " ".join("%s=%s" % (k, v) for k, v in info["keys"].items())
+    _k = _drop_excluded(dict(info.get("keys") or {}))
+    if _k:
+        s += "  按键 %s" % " ".join("%s=%s" % (k, v) for k, v in _k.items())
     if info.get("game_res"):
         s += "  标定于 %sx%s" % tuple(info["game_res"])
     if info.get("crop_rel"):

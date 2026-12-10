@@ -41,6 +41,7 @@ from core.dataset import (IMAGENET_MEAN, IMAGENET_STD, GroupShuffleSampler,
                                load_sessions, negative_breakdown,
                                negatives_for_subset, split_indices)
 from core import speed as speed_mod
+from core import timeline as TL     # 只用来调胶片条解码缓存大小（见 --strip-cache）
 
 
 # ======================================================================
@@ -100,6 +101,10 @@ def parse_args(argv=None):
     p.add_argument("--prefetch", type=int, default=1,
                    help="每个 worker 预取几批。内存占用 ≈ workers x prefetch x batch_size "
                         "x 3.6MB，调太大（比如 12x4x64）会直接把内存打爆")
+    p.add_argument("--min-epochs", type=int, default=20,
+                   help="至少练这么多轮之后才允许「保存 best.pt」和「早停」（默认 20）。"
+                        "验证集小的时候 macro-F1 会早期偶然冲高，best.pt 会停在欠训练的轮次上"
+                        "（实测第 7 轮 vs 第 22 轮，事件召回 35%% vs 82%%）。设 0 = 关掉这个保护")
     p.add_argument("--patience", type=int, default=15, help="val_acc 不提升多少轮后早停")
     p.add_argument("--split-mode", default="by_session",
                    choices=["time_balanced", "time_block", "random"],
@@ -142,6 +147,53 @@ def parse_args(argv=None):
     p.add_argument("--speed-input", action="store_true", default=True,
                    help="把当前速度作为额外通道拼进输入（默认开）。"
                         "同画面在低速=还远、高速=马上到，光靠像素分不出来，必须给标量")
+    p.add_argument("--frame-d-ms", type=float, default=200.0,
+                   help="帧级模式：反应延迟 d（毫秒）。决策帧 = 按键时刻 - d，和部署端一致")
+    p.add_argument("--frame-b-ms", type=float, default=67.0,
+                   help="帧级模式：责任区边界缓冲（毫秒，默认 2 帧）")
+    p.add_argument("--frame-t-act-ms", type=float, default=67.0,
+                   help="帧级模式：动作影响长度（毫秒，默认 2 帧）")
+    p.add_argument("--frame-ln-ms", type=float, default=100.0,
+                   help="帧级模式：硬 N 最短长度（毫秒，默认 3 帧）。比它短的 N 段不造样本")
+    p.add_argument("--frame-group-seconds", type=float, default=15.0,
+                   help="帧级模式：训练顺序按这个大小的「时间块」打乱（块内保持时间顺序，"
+                        "让解码缓存命中）。调小=更随机但更慢，调大=更快但更顺")
+    p.add_argument("--frame-n-approach", type=int, default=4,
+                   help="帧级模式：每个事件之前采几帧「障碍还远」N（0=不采）。"
+                        "这一类是治「太早出手/该等乱按」的唯一药，别关")
+    p.add_argument("--frame-approach-fore-ms", type=float, default=600.0,
+                   help="帧级模式：「障碍还远」往回看多远（毫秒，默认 600）。"
+                        "区间终点自动取动作责任区起点 -(d+b)")
+    p.add_argument("--frame-post-ms", default="150,250,350",
+                   help="帧级模式：按键之后在这些时刻采「换道动画中」的 N"
+                        "（毫秒，逗号分隔；空字符串=不采）。这一类治「动画里重复按」")
+    p.add_argument("--frame-n-short-share", type=float, default=0.25,
+                   help="帧级模式：N 名额里给「短 N（两下之间）」的比例（默认 0.25）。"
+                        "这一类最像动作，给多了模型会变保守、召回掉（实测 0.45 时召回 -7.5 个点）")
+    p.add_argument("--frame-all-sessions", action="store_true",
+                   help="帧级模式：**所有会话都进训练集**，不再留一整局当考卷。"
+                        "验证集改成每局末尾一小段时间块（--frame-val-holdout）。"
+                        "注意：这样离线指标会偏乐观（没有真正没见过的局了），"
+                        "真正的判据是进游戏跑一局")
+    p.add_argument("--frame-val-holdout", type=float, default=0.15,
+                   help="配合 --frame-all-sessions：每局末尾留多少比例的时间块当验证集"
+                        "（默认 0.15 ≈ 每局最后 45 秒；只用于早停/选点，不参与训练）")
+    p.add_argument("--frame-event-stride", type=int, default=1,
+                   help="帧级模式：每 k 个按键只取 1 个（1=全用）。快速验证用："
+                        "整份训练集等比缩到 1/k，组成比例不变、一轮时间也接近 1/k")
+    p.add_argument("--strip-cache", type=int, default=48,
+                   help="每个 worker 缓存多少条已解码的胶片条（默认 48）。"
+                        "一条约 7.4 MB（293x8470x3），所以 48 条 ≈ 357 MB/worker。"
+                        "内存紧张想多开 --workers 时把它调小（例如 8 = 60 MB）")
+    p.add_argument("--n-max-per-seg", type=int, default=6,
+                   help="帧级模式：长 N 段每段最多采几帧（短 N 段整段都采）")
+    p.add_argument("--label-mode", choices=["event", "frame"], default="event",
+                   help="训练样本怎么组织：event=老做法（每个按键一个正样本 + ±offset 合成负样本）；"
+                        "frame=新做法（把胶片条重组成连续时间轴 -> 帧级唯一标签 -> 按帧采样）。"
+                        "frame 模式能治'短 N 学不到'，但需要每局的胶片条基本连续")
+    p.add_argument("--diff-channels", action="store_true", default=False,
+                   help="加 2 个帧差通道（|最后一帧-第3帧|、|最后一帧-第1帧|），把运动显式喂给模型。"
+                        "实测抹掉运动会让事件召回掉 22 点，所以推荐开；通道数 +2")
     p.add_argument("--no-speed-input", dest="speed_input", action="store_false",
                    help="关掉速度标量通道（模型回到 3*K 通道的老结构）")
     p.add_argument("--mirror-keep", type=float, default=0.5,
@@ -230,6 +282,7 @@ def build_cfg(session_dirs, args) -> Config:
         cfg.frame_w = args.frame_w
     # ★ 速度标量通道（2026-11-05）：输入通道从 3*K 变成 3*K+1
     cfg.use_speed = bool(getattr(args, "speed_input", True))
+    cfg.use_diff = bool(getattr(args, "diff_channels", False))
     # ★ N 按键是否也当负样本锚点（用户要求：N 和 AWSD 一样取正和负）
     cfg.n_as_anchor = bool(getattr(args, "n_as_anchor", False))
     cfg.validate()
@@ -401,6 +454,16 @@ def train(argv=None) -> int:
 
     # ---------- 数据 ----------
     cfg = build_cfg(args.sessions, args)
+    # ★ 2026-11-14（用户："每次训练效果差别很大"）：--seed 以前**只用于数据划分**，
+    #   模型初始化 / 打乱顺序 / 增广全是真随机 —— 同一个配置跑两遍能差 10~20 个点，
+    #   拿单次结果做 A/B 比较就是自欺欺人。现在把三个随机源一起播种。
+    import random as _random
+    _random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    log(f"[seed] 已固定随机种子 = {args.seed}（模型初始化 / 打乱 / 增广都可复现）")
     samples = load_sessions(args.sessions)
     log(f"[data] 共 {len(samples)} 个样本，来自 {len(args.sessions)} 个会话")
 
@@ -425,9 +488,12 @@ def train(argv=None) -> int:
     log(f"[data] 原始类别分布: {dict(sorted(cnt.items()))}")
     labels = sorted(cnt.keys())
     log(f"[data] 类别顺序: {labels}")
+    _in_ch_log = (cfg.input_frames * 3
+                  + (2 if getattr(cfg, "use_diff", False) else 0)
+                  + (1 if getattr(cfg, "use_speed", False) else 0))
     log(f"[data] 输入 = 连续 {cfg.input_frames} 帧, 结束于按键前 {cfg.input_end_offset_ms} ms, "
-        f"步长 {cfg.input_stride}  ->  张量通道 "
-        f"{cfg.input_frames*3 + (1 if getattr(cfg, 'use_speed', False) else 0)}"
+        f"步长 {cfg.input_stride}  ->  张量通道 {_in_ch_log}"
+        + ("（含 2 个帧差通道）" if getattr(cfg, "use_diff", False) else "")
         + ("（含 1 个速度标量通道）" if getattr(cfg, "use_speed", False) else ""))
 
     sp = split_indices(samples, train_ratio=1 - args.val_ratio - args.test_ratio,
@@ -450,11 +516,35 @@ def train(argv=None) -> int:
             if rare:
                 log(f"        [警告] {k} 集合中 {rare} 样本不足 10 个，类别权重会被放大到失真")
 
+    # ---- 帧级模式：先算好"按会话"的划分 ----
+    #   必须放在下面的 [rare] 阈值之前：帧级模式的训练集 = 那几个会话的**全部帧**，
+    #   稀有类要按这个池子数，不能按按键级 time_balanced 划分数（实测会误判，
+    #   把一个会话里几十个 G 条目全丢掉）。
+    _frame_mode = (getattr(args, "label_mode", "event") == "frame")
+    _frame_roots: list = []
+    _frame_names: list = []
+    _frame_train_s: set = set()
+    if _frame_mode:
+        _frame_roots = sorted({str(m.get("_root") or "") for m in samples} - {""})
+        _frame_names = [os.path.basename(os.path.normpath(r)) for r in _frame_roots]
+        if len(_frame_names) >= 3:
+            _frame_train_s = set(_frame_names[:-2])
+        elif len(_frame_names) == 2:
+            _frame_train_s = {_frame_names[0]}
+        else:
+            _frame_train_s = set(_frame_names)
+
     # ★ 2026-10-11：样本太少的类别【直接不训练】。
     #   动机（实测）：E 只有 3 个训练样本时，auto 权重给出 218 倍，模型塌成"全预测 E"，
     #   真实样本 acc 0.1529。就算把权重压到 5，3 个样本也学不出泛化 —— 与其让它污染
     #   训练，不如明确剔除，并在日志里写清每个被剔除的类在三个子集里各有多少个。
-    _ntr = Counter(samples[i]["label"] for i in sp["train"])
+    if _frame_mode:
+        _tr_pool = [i for i, m in enumerate(samples)
+                    if os.path.basename(os.path.normpath(str(m.get("_root") or "")))
+                    in _frame_train_s]
+        _ntr = Counter(samples[i]["label"] for i in _tr_pool)
+    else:
+        _ntr = Counter(samples[i]["label"] for i in sp["train"])
     _rare = [l for l in labels if _ntr.get(l, 0) < args.min_train_samples]
     # ★ 2026-10-16（用户："为什么训练的时候没有 N？不是说 37 帧里除了 6 帧会拿一部分当 N 吗"）：
     #   判"稀有类"时**必须把合成负样本算进去**。N 的手动样本通常很少（按 n 是体力活），
@@ -529,6 +619,10 @@ def train(argv=None) -> int:
     #   截断时 N 派生的**只填空余名额**，绝不会把第一趟的挤掉。
     _want_n_anchor = bool(getattr(cfg, "n_as_anchor", False))
     cfg.n_as_anchor = False
+    if getattr(args, "label_mode", "event") == "frame":
+        cfg.animation_neg_enabled = False
+        cfg.approach_neg_enabled = False
+        log("[frame] 帧级模式：不使用旧的 ±offset 合成负样本，N 全部由帧级标注给出")
     neg_tr = negatives_for_subset(samples, sp["train"], cfg, labels)
     neg_va = negatives_for_subset(samples, sp["val"], cfg, labels)
     neg_te = negatives_for_subset(samples, sp["test"], cfg, labels)
@@ -690,6 +784,159 @@ def train(argv=None) -> int:
                                 build_eval_transform(args.img_size), args.img_size,
                                 labels=labels, negatives=neg_te)
 
+
+    # ================= 帧级模式（--label-mode frame）：重建三个数据集 =================
+    # 为什么换掉旧做法：
+    #   旧做法 =「每个按键 → 1 个正样本 + 在 ±offset 处合成的若干 N」。
+    #   同一条胶片条被反复榨取，短 N（3~6 帧）因为凑不出干净窗口被直接丢掉，
+    #   而连续两手之间的"短停顿"恰恰最容易漏按 —— 这就是短 N 召不上去的根因。
+    #   帧级模式先把整局重组成**连续时间轴**（core/timeline.py），给每一帧一个唯一标签，
+    #   再按帧采样（core/sampler.py）：
+    #       · 动作正样本 = 事件决策帧 c = 按键时刻 - d
+    #       · N 样本     = 只在 N 候选段里采；短段整段都采（自然过采样），长段限流
+    #       · ignore 帧  = 不采，但它照样出现在窗口里当上下文
+    #   划分必须按**会话**：同一局里相邻帧时间只差 33ms，按样本随机划分 100% 泄漏。
+    _frame_smp = None
+    _n_real_test = len(sp["test"])
+    _n_real_train, _n_real_val = len(sp["train"]), len(sp["val"])
+    if _frame_mode:
+        from . import sampler as _sm
+        _roots = _frame_roots
+        _names = _frame_names
+        if len(set(_names)) != len(_names):
+            log("[frame][警告] 不同路径下有同名会话，帧级模式会把它俩当成同一局")
+        _n_sess = len(_roots)
+        if _n_sess >= 3:
+            _test_s, _val_s, _train_s = {_names[-1]}, {_names[-2]}, set(_names[:-2])
+        elif _n_sess == 2:
+            # 只有两局：拿第一局同时当训练和验证（早停指标会偏乐观，但至少能跑）
+            _train_s, _val_s, _test_s = {_names[0]}, {_names[0]}, {_names[1]}
+        else:
+            _train_s = _val_s = _test_s = set(_names)
+        log("[frame] 注意：上面那些 [split]/[neg]/[aug] 是「按键级」旧流程的统计，"
+            "帧级模式下只作参考，真正的训练集在下面")
+        log(f"[frame] 帧级模式：d={args.frame_d_ms:g}ms  b={args.frame_b_ms:g}ms  "
+            f"T_act={args.frame_t_act_ms:g}ms  最短N={args.frame_ln_ms:g}ms  "
+            f"长N每段<= {args.n_max_per_seg} 帧")
+        log(f"[frame] 划分（按会话，避免同局泄漏）：train {sorted(_train_s)} / "
+            f"val {sorted(_val_s)} / test {sorted(_test_s)}")
+        _post_offs = tuple(float(x) for x in str(args.frame_post_ms or "").split(",")
+                            if x.strip())
+        # 解码缓存条数：worker 数 × 每 worker 内存 ≈ 条数 × 7.4 MB，
+        # 内存不够就靠这个参数换并行度（解码才是瓶颈，GPU 在 12% 空转）
+        TL.set_cache_size(int(getattr(args, "strip_cache", 48)))
+        log(f"[frame] 胶片条解码缓存 {args.strip_cache} 条/worker"
+            f"（约 {args.strip_cache * 7.4:.0f} MB/worker）")
+        _dsmap = {}
+        _smap = {}      # 每个子集配一个"按时间块打乱"的采样器（解码缓存才命中）
+
+        def _make_ds(_tag, _tls, _items, _is_tr):
+            """按标签过滤 + 建数据集 + 建采样器，train/val 共用一份逻辑。"""
+            _out_lb, _keep = {}, []
+            for _it in _items:
+                if _it.label in labels:
+                    _keep.append(_it)
+                else:
+                    _out_lb[_it.label] = _out_lb.get(_it.label, 0) + 1
+            if _out_lb:
+                log(f"[frame] {_tag}: 丢弃不属于训练类别的条目 {dict(_out_lb)}"
+                    f"（这些类被 [rare] 阈值 --min-train-samples 剔除了）")
+            _items = _keep
+            if args.smoke and len(_items) > 200:
+                _idx = np.linspace(0, len(_items) - 1, 200).astype(int)
+                _items = [_items[i] for i in _idx]
+            _dsmap[_tag] = _sm.FrameDataset(
+                _tls, _items, labels, cfg, img_size=args.img_size,
+                K=cfg.input_frames, stride=cfg.input_stride,
+                transform=(build_train_transform(args.img_size) if _is_tr
+                           else build_eval_transform(args.img_size)),
+                use_diff=bool(getattr(cfg, "use_diff", False)),
+                use_speed=bool(getattr(cfg, "use_speed", False)),
+                train=_is_tr,
+                mirror_ad=(args.mirror_ad if _is_tr else 0.0),
+                mirror_keep=(_mir_keep if _is_tr else 0.0))
+            _smap[_tag] = _sm.SegmentShuffleSampler(
+                _items, _tls, seconds=args.frame_group_seconds, seed=args.seed,
+                shuffle=_is_tr)
+            _st = _sm.plan_stats(_items)
+            log(f"[frame] {_tag:5s} {_st['n']:6d} 个条目  {dict(sorted(_st['labels'].items()))}")
+            log("        来源：" + " / ".join(
+                "%s %d" % (_sm.KIND_NAMES[k], _st["kinds"].get(k, 0))
+                for k in ("action", "n_short", "n_approach", "n_post", "n_long")))
+
+        _all_sess = bool(getattr(args, "frame_all_sessions", False))
+        if _all_sess:
+            # ★ 2026-11-14（用户："把 dataset 里的数据都拿来训练"）：
+            #   不再留一整局当考卷 —— 6 局全部进训练集，验证集改成"每局末尾的一小段时间块"。
+            #   代价必须说清楚：没有真正没见过的局了，离线指标会偏乐观（只能看趋势），
+            #   真正的判据是进游戏跑一局。
+            _hold = float(getattr(args, "frame_val_holdout", 0.15))
+            log(f"[frame][全量] 所有会话都进训练集（{sorted(_names)}）")
+            log(f"[frame][全量] 验证集 = 每局最后 {_hold*100:.0f}% 的时间块"
+                f"（只用于早停/选点，不参与训练；离线分数会比以前好看，不代表真的更好）")
+            _tls, _items = _sm.plan_items(_roots, d_ms=args.frame_d_ms,
+                                          b_ms=args.frame_b_ms,
+                                          t_act_ms=args.frame_t_act_ms,
+                                          l_n_hard_ms=args.frame_ln_ms,
+                                          n_ratio=(args.neg_ratio if args.neg_ratio > 0 else 1.0),
+                                          n_max_per_seg=args.n_max_per_seg,
+                                          n_approach=args.frame_n_approach,
+                                          approach_fore_ms=args.frame_approach_fore_ms,
+                                          post_offsets=_post_offs,
+                                          short_share=args.frame_n_short_share,
+                                          event_stride=args.frame_event_stride,
+                                          split=tuple(_names))
+            _tr, _va = [], []
+            for _it in _items:
+                _tl = _tls[_it.sess]
+                _t0, _t1 = _tl[0].t, _tl[-1].t
+                _cut = _t1 - max(1.0, (_t1 - _t0) * _hold)
+                (_va if _tl[_it.q].t >= _cut else _tr).append(_it)
+            log(f"[frame][全量] 时间切分：验证块 {len(_va)} 条 / 训练 {len(_tr)} 条")
+            _make_ds("train", _tls, _tr, True)
+            _make_ds("val", _tls, _va, False)
+        for _tag, _ss in (() if _all_sess else
+                          (("train", _train_s), ("val", _val_s), ("test", _test_s))):
+            if not _ss:
+                continue
+            _tls, _items = _sm.plan_items(_roots, d_ms=args.frame_d_ms,
+                                          b_ms=args.frame_b_ms,
+                                          t_act_ms=args.frame_t_act_ms,
+                                          l_n_hard_ms=args.frame_ln_ms,
+                                          n_ratio=(args.neg_ratio if args.neg_ratio > 0 else 1.0),
+                                          n_max_per_seg=args.n_max_per_seg,
+                                          n_approach=args.frame_n_approach,
+                                          approach_fore_ms=args.frame_approach_fore_ms,
+                                          post_offsets=_post_offs,
+                                          short_share=args.frame_n_short_share,
+                                          # ★ 只抽**训练集**：验证集是选点用的，
+                                          #   考卷必须完整，否则 best.pt 是在 1/3 的验证集上选的
+                                          event_stride=(args.frame_event_stride
+                                                        if _tag == "train" else 1),
+                                          split=tuple(_ss))
+            _make_ds(_tag, _tls, _items, _tag == "train")
+        train_ds = _dsmap.get("train") or _dsmap.get("test")
+        val_ds = _dsmap.get("val") or _dsmap.get("test")
+        test_ds = _dsmap.get("test") or _dsmap.get("val")
+        _frame_smp = {"train": _smap.get("train") or _smap.get("test"),
+                      "val": _smap.get("val") or _smap.get("test"),
+                      "test": _smap.get("test") or _smap.get("val")}
+        if train_ds is None:
+            log("[frame][错误] 一个条目都没规划出来，检查数据目录和会话划分")
+            return 1
+        _n_real_test = len(test_ds)
+        _n_real_train, _n_real_val = len(train_ds), len(val_ds)
+        log(f"[frame] 训练顺序：每轮重排 {args.frame_group_seconds:g}s 时间块的先后，"
+            f"块内保持时间顺序（同一块共用胶片条 -> JPEG 只解一次）")
+        # 帧级数据集没有"胶片条"的概念，也自带 N 限流，旧的加速/重加权都不适用
+        args.group_shuffle = False
+        if args.speed_balance > 0:
+            log("[frame] 已关闭 --speed-balance（帧级采样自己按 N 段限流，速度重加权会把它搅乱）")
+            args.speed_balance = 0
+        if args.source_weight:
+            log("[frame] 已忽略 --source-weight（帧级模式没有「源样本」这个概念）")
+            args.source_weight = None
+
     # ---------- 速度覆盖度（游戏速度随存活时间上升）----------
     sp_all = [float(m.get("speed_px_s") or 0.0) for m in samples]
     n_ok = sum(1 for x in sp_all if x > 0)
@@ -734,7 +981,11 @@ def train(argv=None) -> int:
     if args.workers > 0:
         dl_kw.update(persistent_workers=True,
                      prefetch_factor=max(1, int(getattr(args, "prefetch", 2))))
-    if args.speed_balance > 0:
+    if _frame_mode:
+        # 帧级模式：顺序由 SegmentShuffleSampler 决定（时间块打乱，块内连续）
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size,
+                                  sampler=_frame_smp["train"], **dl_kw)
+    elif args.speed_balance > 0:
         from torch.utils.data import WeightedRandomSampler
         wts = speed_mod.dataset_weights([samples[i] for i in sp["train"]], neg_tr,
                                         args.speed_balance)
@@ -755,24 +1006,38 @@ def train(argv=None) -> int:
         else:
             train_loader = DataLoader(train_ds, batch_size=args.batch_size,
                                       shuffle=True, **dl_kw)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, **dl_kw)
-    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, **dl_kw)
+    if _frame_mode:
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size,
+                                sampler=_frame_smp["val"], **dl_kw)
+        test_loader = DataLoader(test_ds, batch_size=args.batch_size,
+                                 sampler=_frame_smp["test"], **dl_kw)
+    else:
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, **dl_kw)
+        test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, **dl_kw)
     # ★ 最终评估额外看一眼「只用真实样本」的成绩：合成 N 负样本占了测试集 3/4，
     #   混在一起算 accuracy 会把成绩吹得很高（2026-09-24）。
-    real_test_ds = MultiFrameDataset([samples[i] for i in sp["test"]], cfg,
-                                     build_eval_transform(args.img_size), args.img_size,
-                                     labels=labels, negatives=None)
+    if _frame_mode:
+        # 帧级模式里测试集每一项本身就是"某一段真实画面的某一帧"，再没有
+        # "真实 vs 合成"的区别，所以直接用 test_ds —— 这是最干净的可比指标。
+        real_test_ds = test_ds
+    else:
+        real_test_ds = MultiFrameDataset([samples[i] for i in sp["test"]], cfg,
+                                         build_eval_transform(args.img_size), args.img_size,
+                                         labels=labels, negatives=None)
     real_test_loader = DataLoader(real_test_ds, batch_size=args.batch_size,
                                   shuffle=False, **dl_kw)
 
     # ---------- 模型 ----------
-    _in_ch = cfg.input_frames * 3 + (1 if getattr(cfg, "use_speed", False) else 0)
+    from .dataset import model_in_channels as _mic
+    _in_ch = _mic(cfg.input_frames, getattr(cfg, "use_diff", False),
+                  getattr(cfg, "use_speed", False))
     model = build_model(cfg.input_frames, len(labels),
                         pretrained=not args.no_pretrained,
                         weights_path=args.pretrained_weights,
                         in_channels=_in_ch).to(device)
     n_param = sum(p.numel() for p in model.parameters())
     log(f"[model] EfficientNet-B0  参数 {n_param/1e6:.2f} M  输入通道 {_in_ch}"
+        + ("（含 2 个帧差通道）" if getattr(cfg, "use_diff", False) else "")
         + ("（含速度标量通道：z=log1p(px/s)/4.6）" if getattr(cfg, "use_speed", False) else ""))
 
     weights = None
@@ -781,9 +1046,13 @@ def train(argv=None) -> int:
         #   也真实地占了一大半条目（这次 3410/4543 = 75%）。以前只数"真实样本"，
         #   N 的权重被算成 9.06，可它又占了 75% 的条目 —— N 被**双重放大**，
         #   于是模型变成"倾向不动"：A/D/S/W 有 20~43% 被预测成 N。
-        cnt = Counter(samples[i]["label"] for i in sp["train"])
-        for _i, _e in neg_tr:
-            cnt["N"] += 1
+        if _frame_mode:
+            # 帧级模式的训练分布是"采样规划出来的"，直接问数据集要，别再按样本数推算
+            cnt = Counter(train_ds.class_counts())
+        else:
+            cnt = Counter(samples[i]["label"] for i in sp["train"])
+            for _i, _e in neg_tr:
+                cnt["N"] += 1
         freq = np.array([cnt.get(l, 0) for l in labels], dtype=np.float64)
         freq = np.maximum(freq, 1.0)
         w_raw = freq.sum() / (len(labels) * freq)
@@ -860,7 +1129,7 @@ def train(argv=None) -> int:
                      "per_class": _brows}
         log("")
         log("【微调前 · 初代模型在同一测试集上】")
-        log(f"  真实样本 {len(sp['test'])} 个   Accuracy {_ba:.4f}   "
+        log(f"  真实样本 {_n_real_test} 个   Accuracy {_ba:.4f}   "
             f"macro-F1 {base_real['macro_f1']:.4f}")
         log(f"  {'类别':<6}{'样本':>7}{'precision':>11}{'recall':>9}{'f1':>8}")
         for rr in _brows:
@@ -939,7 +1208,21 @@ def train(argv=None) -> int:
         sel_now = va_f1 if args.select_metric == "macro_f1" else va_acc
         sched.step(sel_now)
         best_acc = max(best_acc, va_acc)
-        improved = sel_now > best_metric + 1e-6
+        # ★ 2026-11-11（帧级 v3 踩的坑）：验证集只有一局几百个样本，
+        #   macro-F1 在第 7 轮偶然冲到 0.686 之后 15 轮没再超过 —— 于是 best.pt
+        #   停在**欠训练**的第 7 轮，事件召回 35.4%；而最后一轮（22 轮）是 82.1%。
+        #   同一个训练过程，选点选错就差一倍。所以加一个"最少练够几轮才允许选点/早停"。
+        #   ★ 2026-11-13 修正：第一版写成了"不选点但仍算一次没提升"，结果 patience 在
+        #     这段"保护期"里被耗尽 —— 40 轮的训练在第 12 轮就早停了，而且 best.pt
+        #     一次都没存（只有 last.pt）。现在这段保护期里 patience **不累加**、
+        #     best_metric 也不动，到了 min_epochs 之后才开始正常选点/早停。
+        _mined = int(getattr(args, "min_epochs", 0) or 0)
+        if (epoch + 1) < _mined:
+            if epoch == 0 or (epoch + 1) % 5 == 0:
+                log(f"        （第 {epoch+1} 轮 < --min-epochs {_mined}：先不选点、不早停，"
+                    f"当前 {args.select_metric} {sel_now:.4f} / val_acc {va_acc:.4f}）")
+            continue
+        improved = (sel_now > best_metric + 1e-6)
         if improved:
             best_metric, bad = sel_now, 0
             torch.save({"model_state_dict": model.state_dict(),
@@ -976,14 +1259,21 @@ def train(argv=None) -> int:
     best_path = os.path.join(args.out, "best.pt")
     if os.path.isfile(best_path):
         model.load_state_dict(torch.load(best_path, map_location=device)["model_state_dict"])
+    elif os.path.isfile(os.path.join(args.out, "last.pt")):
+        # ★ 2026-11-13：一次都没选过点（例如 --min-epochs 比总轮数还大、或者全都没提升）
+        #   时 best.pt 不存在 —— 部署工具（5_评估 / 6_自动玩）全都读 best.pt，会直接报错。
+        #   这里用最后一轮顶上，并在日志里说清楚，免得你以为选过点。
+        log("[警告] 整个过程一次都没有保存 best.pt —— 用最后一轮（last.pt）顶替，"
+            "这一版不是「验证集最优」，是「最后一次」")
     # ★ 先看「只用真实样本」的成绩 —— 这才是上线时的真实水平
     #   （全量测试集里合成 N 负样本占了 3/4，accuracy 会被吹高）
     r_loss, r_acc, r_cm = evaluate(model, real_test_loader, crit, device, len(labels),
                                    scaler is not None)
     r_rows = per_class_report(r_cm, labels)
     r_f1 = float(np.mean([x["f1"] for x in r_rows]))
-    log(f"【真实样本】{len(sp['test'])} 个（不含合成负样本）  "
-        f"Accuracy {r_acc:.4f}   macro-F1 {r_f1:.4f}")
+    log(f"【真实样本】{_n_real_test} 个"
+        + ("（帧级模式：测试集每一项都是真实帧）" if _frame_mode else "（不含合成负样本）")
+        + f"  Accuracy {r_acc:.4f}   macro-F1 {r_f1:.4f}")
     log(f"  {'类别':<6}{'样本':>7}{'precision':>11}{'recall':>9}{'f1':>8}")
     for r in r_rows:
         log(f"  {r['label']:<6}{r['n']:>7}{r['precision']:>11.4f}{r['recall']:>9.4f}{r['f1']:>8.4f}")
@@ -1005,7 +1295,7 @@ def train(argv=None) -> int:
             log("  [提示] 微调后反而更差 —— 多半是学习率太大或数据/标签有问题，"
                 "建议调小 --lr 或减少轮数")
     log("")
-    log("【全量含合成负样本】")
+    log("【全量测试集】" + ("（帧级模式：和上面是同一批）" if _frame_mode else "（含合成负样本）"))
     te_loss, te_acc, cm = evaluate(model, test_loader, crit, device, len(labels), scaler is not None)
     log(f"测试 Loss {te_loss:.4f}   Accuracy {te_acc:.4f}")
     log("\n每类指标:")
@@ -1028,9 +1318,13 @@ def train(argv=None) -> int:
     log("【结论 · 两把尺子（跨模型比较必须用同一栏）】")
     log(f"  真实样本   (上线时的真实水平) : Accuracy {r_acc:.4f}   macro-F1 {r_f1:.4f}")
     log(f"  全量含合成 (训练口径, N 占多数): Accuracy {te_acc:.4f}   macro-F1 {macro_f1:.4f}")
-    log("  [!] 全量里合成负样本占了约 3/4，accuracy 会被吹高；拿一个模型的")
-    log("      「真实样本」去比另一个模型的「全量」，就会误以为「数据多了反而更差」。")
-    log("      要公正对比几个模型，用： python tools\\对比模型.py --runs <目录A> <目录B>")
+    if _frame_mode:
+        log("  [i] 帧级模式没有「合成负样本」，两栏是同一批帧 —— 只看 macro-F1 就够。")
+        log("      上线前再用 tools\\事件级评估.py 看召回 / N 误触发（那才是手感）")
+    else:
+        log("  [!] 全量里合成负样本占了约 3/4，accuracy 会被吹高；拿一个模型的")
+        log("      「真实样本」去比另一个模型的「全量」，就会误以为「数据多了反而更差」。")
+        log("      要公正对比几个模型，用： python tools\\对比模型.py --runs <目录A> <目录B>")
     log(f"  model_meta.json 的 test_acc / macro_f1 记的是【全量】那一栏：{te_acc:.4f} / {macro_f1:.4f}")
     log("      【真实样本】那一栏在 real_only_acc / real_only_macro_f1 字段。")
     log("=" * 78)
@@ -1055,10 +1349,10 @@ def train(argv=None) -> int:
 
     metrics = {"test_loss": te_loss, "test_acc": te_acc, "macro_f1": macro_f1,
                "real_only_acc": r_acc, "real_only_macro_f1": r_f1,
-               "real_only_per_class": r_rows, "n_real_test": len(sp["test"]),
+               "real_only_per_class": r_rows, "n_real_test": _n_real_test,
                "select_metric": args.select_metric, "best_val_metric": best_metric,
                "per_class": rows, "confusion": cm.tolist(), "labels": labels,
-               "n_train": len(sp["train"]), "n_val": len(sp["val"]), "n_test": len(sp["test"]),
+               "n_train": _n_real_train, "n_val": _n_real_val, "n_test": _n_real_test,
                "input_frames": cfg.input_frames, "input_end_offset_ms": cfg.input_end_offset_ms,
                "img_size": args.img_size, "split_mode": args.split_mode,
                "elapsed_sec": round(time.time() - t_start, 1)}
@@ -1076,7 +1370,9 @@ def train(argv=None) -> int:
         "input_end_offset_ms": cfg.input_end_offset_ms, "input_stride": cfg.input_stride,
         # ★ 速度标量通道：部署端（6_自动玩.py）必须照这两个字段准备输入，否则通道数对不上
         "speed_input": bool(getattr(cfg, "use_speed", False)),
-        "in_channels": cfg.input_frames * 3 + (1 if getattr(cfg, "use_speed", False) else 0),
+        "diff_channels": 2 if getattr(cfg, "use_diff", False) else 0,
+        "in_channels": _in_ch,
+        "label_mode": getattr(args, "label_mode", "event"),
         # 负样本的取样偏移也记下来：评估时复现同一套，指标才和训练日志对得上
         "animation_neg_end_ms": list(cfg.animation_neg_end_ms or ()),
         "approach_neg_end_ms": list(cfg.approach_neg_end_ms or ()),

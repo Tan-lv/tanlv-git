@@ -464,6 +464,21 @@ def main() -> int:
         "--input-stride", str(stride),
         "--select-metric", "macro_f1",
     ]
+    # ★ 2026-11-10：细调必须**继承初代模型的输入定义**，否则通道数对不上：
+    #   帧差通道少拼 2 个 -> load_state_dict 直接报 size mismatch（21 vs 19）。
+    #   训练方式（event / frame）也要跟着初代走，不然等于换了一张考卷。
+    _base_meta = {}
+    try:
+        _base_meta = json.load(open(os.path.join(os.path.dirname(ckpt), "model_meta.json"),
+                                    encoding="utf-8"))
+    except Exception:
+        _base_meta = {}
+    if int(_base_meta.get("diff_channels") or 0) > 0:
+        extra += ["--diff-channels"]
+        print("  输入定义 : 继承初代模型的 2 个帧差通道")
+    if str(_base_meta.get("label_mode") or "event") == "frame":
+        extra += ["--label-mode", "frame"]
+        print("  训练方式 : 继承初代模型的帧级训练（frame）")
     if rules:
         extra += ["--source-weight", ",".join(rules)]
 

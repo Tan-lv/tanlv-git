@@ -39,8 +39,8 @@ try:
 except Exception:
     pass
 
-from core.dataset import (build_eval_transform, flatten_frames,  # noqa: E402
-                               load_sessions, read_strip,
+from core.dataset import (build_eval_transform, build_model_input,  # noqa: E402
+                               flatten_frames, load_sessions, read_strip,
                                select_window_indices, split_indices,
                                to_video_tensor)
 from core.model import build_model                                     # noqa: E402
@@ -91,6 +91,8 @@ def eval_run(run_dir: str, samples, idxs, device, batch: int):
     img = int(meta.get("img_size", 224))
     end_off = int(meta.get("input_end_offset_ms", 0))
     stride = int(meta.get("input_stride", 1))
+    _speed_in = bool(meta.get("speed_input"))           # 见 core/dataset.build_model_input
+    _diff_in = bool(int(meta.get("diff_channels") or 0) > 0)
     model = build_model(K, len(labels), pretrained=False,
                         in_channels=meta.get("in_channels"))
     ck = torch.load(cp, map_location=device, weights_only=False)
@@ -106,10 +108,10 @@ def eval_run(run_dir: str, samples, idxs, device, batch: int):
                 s = samples[i]
                 wi = select_window_indices(s, K, stride, -end_off)
                 frames = read_strip(s, wi)
-                _x = flatten_frames(tf(to_video_tensor(frames)))
-                if meta.get("speed_input"):
-                    _z = min(__import__("math").log1p(max(0.0, float(s.get("speed_px_s") or 0.0))) / 4.6, 2.0)
-                    _x = torch.cat([_x, torch.full((1, _x.shape[-2], _x.shape[-1]), _z, dtype=_x.dtype)], 0)
+                # ★ 通道拼接统一走 build_model_input（帧差 + 速度），别再手搓
+                _x = build_model_input(tf(to_video_tensor(frames)),
+                                       use_diff=_diff_in, use_speed=_speed_in,
+                                       speed_px_s=float(s.get("speed_px_s") or 0.0))
                 xs.append(_x)
                 ys.append(n_idx[s["label"]])
             x = torch.stack(xs).to(device)
@@ -208,6 +210,9 @@ def eval_occlusion(run_dir, samples, idxs, device, batch, regions, thr):
     img = int(meta.get("img_size", 224))
     end_off = int(meta.get("input_end_offset_ms", 0))
     stride = int(meta.get("input_stride", 1))
+    # ★ 帧差 / 速度通道必须按 model_meta 拼，否则 21 通道的模型会直接崩
+    _speed_in = bool(meta.get("speed_input"))
+    _diff_in = bool(int(meta.get("diff_channels") or 0) > 0)
     model = build_model(K, len(labels), pretrained=False,
                         in_channels=meta.get("in_channels"))
     ck = torch.load(os.path.join(run_dir, "best.pt"), map_location=device, weights_only=False)
@@ -223,10 +228,9 @@ def eval_occlusion(run_dir, samples, idxs, device, batch, regions, thr):
             frames = read_strip(s, wi)
             xs = []
             for _, rg in regions:
-                _x = flatten_frames(tf(to_video_tensor(apply_mask(frames, rg))))
-                if meta.get("speed_input"):
-                    _z = min(__import__("math").log1p(max(0.0, float(s.get("speed_px_s") or 0.0))) / 4.6, 2.0)
-                    _x = torch.cat([_x, torch.full((1, _x.shape[-2], _x.shape[-1]), _z, dtype=_x.dtype)], 0)
+                _x = build_model_input(tf(to_video_tensor(apply_mask(frames, rg))),
+                                       use_diff=_diff_in, use_speed=_speed_in,
+                                       speed_px_s=float(s.get("speed_px_s") or 0.0))
                 xs.append(_x)
             x = torch.stack(xs).to(device)                  # (R, C, H, W)
             p = torch.softmax(model(x).float(), dim=1).cpu().numpy()

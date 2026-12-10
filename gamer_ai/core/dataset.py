@@ -22,6 +22,7 @@ from PIL import Image
 from torch.utils.data import Dataset, Sampler
 
 from .config import Config
+from .config import EXCLUDE_LABELS as _EXCLUDE_LABELS
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -43,6 +44,7 @@ def load_session(root: str, skip_missing: bool = True) -> List[dict]:
         raise FileNotFoundError(f"找不到 {path}")
     out = []
     n_missing = 0
+    n_excluded = 0
     missing_eg: List[str] = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
@@ -55,6 +57,12 @@ def load_session(root: str, skip_missing: bool = True) -> List[dict]:
                 n_missing += 1
                 continue
             m["_root"] = root
+            # ★ 整个项目不再使用的类别（见 core/config.py 的 EXCLUDE_LABELS）。
+            #   数据其实已经被 tools\剔除标签.py 移走了，这里是第二道保险：
+            #   万一以后有人把数据搬回来、或者旧会话里还留着，也不会偷偷进训练。
+            if str(m.get("label", "")).upper() in _EXCLUDE_LABELS:
+                n_excluded += 1
+                continue
             if skip_missing:
                 rel = str(m.get("file", "")).replace("/", os.sep).replace("\\", os.sep)
                 if rel and not os.path.isfile(os.path.join(root, rel)):
@@ -63,6 +71,10 @@ def load_session(root: str, skip_missing: bool = True) -> List[dict]:
                         missing_eg.append(str(m.get("id", "?")))
                     continue
             out.append(m)
+    if n_excluded:
+        print(f"[data] {os.path.basename(str(root))}: 跳过 {n_excluded} 条"
+              f"「不再使用的类别」样本（core/config.py 的 EXCLUDE_LABELS = "
+              f"{sorted(_EXCLUDE_LABELS)}）")
     if n_missing:
         print(f"[data] ⚠ {os.path.basename(str(root))}: 有 {n_missing} 条记录的文件在磁盘上找不到"
               f"（例如 {', '.join(missing_eg)}），已跳过；"
@@ -429,6 +441,33 @@ def append_speed_channel(x, speed_px_s):
     return _t.cat([x, _t.full((1, x.shape[-2], x.shape[-1]), z, dtype=x.dtype)], dim=0)
 
 
+def build_model_input(x_frames, use_diff: bool = False, use_speed: bool = False,
+                      speed_px_s=0.0):
+    """把已归一化的 (K,3,H,W) 帧拼成模型输入 (C,H,W)。
+
+    ★ 2026-11-10：训练 / 评估 / 部署**三处共用这一份**，否则通道数一改就漏一处。
+      基础：3K 个图像通道（6 帧早融合）
+      可选：+2 个帧差通道 |gray[-1]-gray[-3]|、|gray[-1]-gray[0]|（显式运动量）
+      可选：+1 个速度标量通道（整图填同一个值）
+    """
+    import torch as _t
+    x = flatten_frames(x_frames)
+    extras = []
+    if use_diff:
+        g = x_frames.mean(dim=1)                     # (K,H,W) 灰度
+        extras.append((g[-1] - g[-3]).abs().unsqueeze(0))
+        extras.append((g[-1] - g[0]).abs().unsqueeze(0))
+    if use_speed:
+        z = speed_to_z(speed_px_s)
+        extras.append(_t.full((1, x.shape[-2], x.shape[-1]), z, dtype=x.dtype))
+    return _t.cat([x] + extras, dim=0) if extras else x
+
+
+def model_in_channels(K: int, use_diff: bool = False, use_speed: bool = False) -> int:
+    """按开关算出模型该吃几个通道（训练写 meta、部署读 meta，两边都用它）。"""
+    return int(K) * 3 + (2 if use_diff else 0) + (1 if use_speed else 0)
+
+
 def build_input(sample: dict, end_ms: float, transform, meta: dict,
                 stride: int = None):
     """从一条样本记录建模型输入张量 (C,H,W)。end_ms 为窗口结束时间（相对按键）。"""
@@ -555,16 +594,10 @@ class MultiFrameDataset(Dataset):
             x = torch.flip(x, dims=[-1])
             if label in self.AD_PAIRS:
                 label = self.AD_PAIRS[label]
-        x = flatten_frames(x)                                # (K*3,H,W)
-        if getattr(self.cfg, "use_speed", False):
-            # ★ 速度标量通道（2026-11-05）：整张图填同一个值，作为第 3*K+1 个通道。
-            #   公式必须和部署端（6_自动玩.py 的 _input_tensor）一字不差，
-            #   否则训练/上线用的不是同一个量纲。
-            import math
-            sp = float(meta.get("speed_px_s") or 0.0)
-            z = min(math.log1p(max(0.0, sp)) / 4.6, 2.0)
-            x = torch.cat([x, torch.full((1, x.shape[-2], x.shape[-1]),
-                                         z, dtype=x.dtype)], dim=0)
+        x = build_model_input(x,
+                             use_diff=bool(getattr(self.cfg, "use_diff", False)),
+                             use_speed=bool(getattr(self.cfg, "use_speed", False)),
+                             speed_px_s=float(meta.get("speed_px_s") or 0.0))
         y = self.label_to_idx[label]
         if self.weights is not None:
             return x, y, float(self.weights[i] if i < len(self.weights) else 1.0)

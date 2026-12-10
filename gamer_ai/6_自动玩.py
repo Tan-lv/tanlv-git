@@ -61,7 +61,18 @@ from __future__ import annotations
 #    不会再因为路径没更新而误跑上一次的旧模型。
 #    想固定某个模型：换成那个 run 目录的绝对路径即可（写了路径就它说了算），例如
 #      MODEL_DIR = r"D:\deeplearning\make_dataset\gamer_ai\profiles\旧版横屏_1903x1070\runs\旧版横屏_1903x1070_20261104_1908"
-MODEL_DIR = None
+# ★ 2026-11-13：两个 6类_全量 目录的区别（别选错）：
+#      ..._20261113_1945   半成品：训练被我这边一个 bug 中途停掉（12 轮），**没有 best.pt**
+#      ..._20261113_2058   完整的 6 类模型（20 轮有效训练 + 36 分钟早停），有 best.pt
+#   实测成绩（ZQ2 考卷）：6类 77.9% 召回 / 11.1% N 误触发 vs 旧模型 92.5% / 3.0%。
+#   想玩得准就用旧模型那一行；只想试试 6 类的手感就用下面这行。
+# ★ 2026-11-14：5 类（A/D/S/W/N）+ **全部 6 局进训练**（验证集是每局最后 15% 的时间块）。
+#   离线分数比以前"好看"，但那是把 ZQ1/ZQ2 也拿去训练的结果，别当真实水平；
+#   真正的判据是进游戏跑。
+MODEL_DIR = r"D:\deeplearning\make_dataset\gamer_ai\profiles\横屏_1920x1080_WASDN\runs\横屏_1920x1080_WASDN_20261115_1548"
+# 上一版（6 类，留 ZQ2 当考卷，你玩着觉得不错的那版）：
+# MODEL_DIR = r"D:\deeplearning\make_dataset\gamer_ai\profiles\横屏_1920x1080(新酷跑)\runs\6类_全量_20261113_2058"
+# MODEL_DIR = r"D:\deeplearning\make_dataset\gamer_ai\profiles\横屏_1920x1080(新酷跑)\runs\横屏_1920x1080(新酷跑)_20261109_1419"
 
 
 # ==============================================================================
@@ -181,7 +192,8 @@ from core.capture import WindowCapture
 from core.config import Config, key_for_label
 from core.geometry import deploy_geometry, rel_from_crop
 from core.geometry import describe as geo_describe
-from core.dataset import build_eval_transform, flatten_frames, to_video_tensor
+from core.dataset import (build_eval_transform, build_model_input, flatten_frames,
+                          model_in_channels, to_video_tensor)
 from core.model import build_model
 from core.recorder import RingBuffer, resolve_path
 from core.runs import list_runs, pick_run   # 自动挑选模型用
@@ -196,7 +208,19 @@ def load_run(run_dir: str):
     if not os.path.isfile(meta_path):
         raise FileNotFoundError(f"找不到 {meta_path}（这个目录应该是训练产出目录，检查路径有没有写错）")
     if not os.path.isfile(ckpt_path):
-        raise FileNotFoundError(f"找不到 {ckpt_path}")
+        # ★ 2026-11-13：训练中途被打断/早停 bug 的目录里只有 last.pt，没有 best.pt。
+        #   以前这里直接抛 FileNotFoundError，用户一脸问号。现在退回 last.pt 并明确警告
+        #   （last.pt 是"最后一轮"，不是"验证集最优轮"，成绩通常会差一点）。
+        _last = os.path.join(run_dir, "last.pt")
+        if os.path.isfile(_last):
+            print(f"[模型][警告] 这个目录没有 best.pt（训练可能没正常结束），"
+                  f"退回用 last.pt（最后一轮，不是验证集最优轮）")
+            ckpt_path = _last
+        else:
+            _have = [x for x in ("best.pt", "last.pt") if os.path.isfile(os.path.join(run_dir, x))]
+            raise FileNotFoundError(
+                f"找不到 {ckpt_path}，也没有 last.pt。这个目录里只有 {_have or '（啥都没有）'};"
+                f" 换一个训练产出目录，或者检查是不是选到了训练中途的数据目录")
     with open(meta_path, encoding="utf-8") as f:
         meta = json.load(f)
     thr = dict(DEFAULT_THRESHOLDS)
@@ -258,9 +282,14 @@ class Player:
         #   一律以 model_meta.json 记的为准，别自己算 —— 否则通道数对不上直接报错。
         #   （注意：必须在下面那行 print 之前定义，否则会 AttributeError）
         self.speed_input = bool(m.get("speed_input", False))
-        self.in_channels = int(m.get("in_channels") or (self.K * 3))
+        # ★ 帧差通道：训练端（--diff-channels）多喂了 2 个运动量通道，
+        #   部署端必须一模一样地拼上，否则通道数对不上直接崩 / 通道错位等于喂噪声。
+        self.use_diff = bool(int(m.get("diff_channels") or 0) > 0)
+        self.in_channels = int(m.get("in_channels")
+                              or model_in_channels(self.K, self.use_diff, self.speed_input))
         print(f"[run] {os.path.abspath(run_dir)}")
         print(f"      类别 {self.labels}  输入 {self.K} 帧 ({self.in_channels} 通道"
+              + ("，含帧差" if self.use_diff else "")
               + ("，含速度标量" if self.speed_input else "") + ")  "
               f"test_acc {m.get('test_acc', float('nan')):.4f}")
         # ★ 2026-10-15：说清楚这次按哪张按键表发键 —— 换游戏/加按键后就靠这几行确认
@@ -621,15 +650,15 @@ class Player:
             if f is None:
                 return None
             frames.append(f)
-        x = to_video_tensor(np.stack(frames))
-        x = flatten_frames(self.transform(x))
-        if getattr(self, "speed_input", False):
-            # ★ 与训练端（core/dataset.py）必须**一字不差**，否则量纲不一致等于喂噪声
-            import math
-            sp = float(self._live_speed())
-            z = min(math.log1p(max(0.0, sp)) / 4.6, 2.0)
-            x = torch.cat([x, torch.full((1, x.shape[-2], x.shape[-1]),
-                                         z, dtype=x.dtype)], dim=0)
+        x = to_video_tensor(np.stack(frames))      # (K,3,H,W)
+        x = self.transform(x)
+        # ★ 顺序必须是「先归一化 → 再拼通道」：core/dataset.build_model_input 在
+        #   传入的（已归一化）张量上算帧差。训练/评估/部署三处共用这一个函数，
+        #   只要都走它，量纲就一定对得上。
+        x = build_model_input(x, use_diff=getattr(self, "use_diff", False),
+                              use_speed=getattr(self, "speed_input", False),
+                              speed_px_s=(self._live_speed()
+                                          if getattr(self, "speed_input", False) else 0.0))
         return x.unsqueeze(0).to(self.device)
 
     # ------------------------------------------------------------------
